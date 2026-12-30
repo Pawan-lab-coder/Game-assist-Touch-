@@ -1,0 +1,6 @@
+{
+  "name": "Game Assist Touch",
+  "description": "Cyberpunk tactical gaming overlay with dual-engine touch simulation (Shizuku & AccessibilityService), floating capsule mini-bar, customizable triggers, and Room-backed gesture presets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

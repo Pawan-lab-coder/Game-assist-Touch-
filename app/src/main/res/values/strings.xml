@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Game Assist Touch</string>
+    <string name="accessibility_service_description">Executes user-configured touch taps, linear swipes, and Bezier gesture macros from Game Assist Touch overlay triggers.</string>
+    <string name="overlay_notification_channel_name">Game Assist Overlay Engine</string>
+    <string name="overlay_notification_title">Game Assist Touch Active</string>
+    <string name="overlay_notification_text">Floating capsule &amp; touch simulation engine ready</string>
+</resources>
