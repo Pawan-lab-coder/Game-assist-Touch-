@@ -21,13 +21,148 @@ import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.SystemServiceHelper
 import java.lang.reflect.Method
-import java.util.concurrent.ConcurrentHashMap
+import java.util.TreeMap
+import java.util.concurrent.Executors
 
 // [BLOCK: PERMISSION_AND_BACKEND_MANAGER]
 /**
- * Low-latency touch & key injection via Shizuku Binder IPC wrapping android.hardware.input.IInputManager.
- * Tracks every active virtual pointer ID in a ConcurrentHashMap so crashes, binder drops, or
- * panic releases always lift stuck pointers cleanly.
+ * Pure Kotlin unified multi-touch frame tracker modeled after GG Game Space's
+ * TouchManager (`fingerIdSet` sorted set, max 10 concurrent virtual pointers).
+ *
+ * Why this fixes multi-touch glitches:
+ * Android's InputDispatcher cancels EVERY active injected finger if a new event arrives with
+ * `ACTION_DOWN` and `pointerCount == 1`. This tracker merges ALL concurrent virtual pointers
+ * into a single coherent MotionEvent frame:
+ *  - 1st finger down  -> ACTION_DOWN (pointerCount = 1)
+ *  - 2nd+ finger down -> ACTION_POINTER_DOWN | (idx << 8) with ALL active pointers
+ *  - move             -> ACTION_MOVE with ALL active pointers
+ *  - non-last up      -> ACTION_POINTER_UP | (idx << 8) with ALL active pointers
+ *  - last finger up   -> ACTION_UP (pointerCount = 1)
+ */
+class MultiTouchFrameTracker {
+
+    data class PointerSnapshot(
+        val pointerId: Int,
+        val x: Float,
+        val y: Float,
+        val pressure: Float = 1.0f,
+        val size: Float = 1.0f
+    )
+
+    data class TouchFrame(
+        val downTime: Long,
+        val eventTime: Long,
+        val action: Int,
+        val pointers: List<PointerSnapshot>
+    ) {
+        val actionMasked: Int get() = action and ACTION_MASK
+        val actionIndex: Int get() = (action and ACTION_POINTER_INDEX_MASK) shr ACTION_POINTER_INDEX_SHIFT
+    }
+
+    private val active = TreeMap<Int, PointerSnapshot>()
+    private var currentDownTime: Long = 0L
+
+    @Synchronized
+    fun activeCount(): Int = active.size
+
+    @Synchronized
+    fun activePointerIds(): Set<Int> = active.keys.toSet()
+
+    @Synchronized
+    fun pointerDown(pointerId: Int, x: Float, y: Float, eventTime: Long): TouchFrame {
+        val safeId = pointerId.coerceIn(0, MAX_POINTER_ID)
+        val wasEmpty = active.isEmpty()
+        if (wasEmpty) {
+            currentDownTime = eventTime
+        }
+        val wasAlreadyDown = active.containsKey(safeId)
+        active[safeId] = PointerSnapshot(safeId, x, y)
+        val list = active.values.toList()
+        val idx = list.indexOfFirst { it.pointerId == safeId }.coerceAtLeast(0)
+        val action = when {
+            wasEmpty -> ACTION_DOWN
+            wasAlreadyDown -> ACTION_MOVE
+            else -> ACTION_POINTER_DOWN or (idx shl ACTION_POINTER_INDEX_SHIFT)
+        }
+        return TouchFrame(
+            downTime = currentDownTime,
+            eventTime = eventTime,
+            action = action,
+            pointers = list
+        )
+    }
+
+    @Synchronized
+    fun pointerMove(pointerId: Int, x: Float, y: Float, eventTime: Long): TouchFrame? {
+        val safeId = pointerId.coerceIn(0, MAX_POINTER_ID)
+        val prev = active[safeId] ?: return null
+        active[safeId] = prev.copy(x = x, y = y)
+        return TouchFrame(
+            downTime = currentDownTime,
+            eventTime = eventTime,
+            action = ACTION_MOVE,
+            pointers = active.values.toList()
+        )
+    }
+
+    @Synchronized
+    fun pointerUp(pointerId: Int, x: Float, y: Float, eventTime: Long): TouchFrame? {
+        val safeId = pointerId.coerceIn(0, MAX_POINTER_ID)
+        val prev = active[safeId] ?: return null
+        active[safeId] = prev.copy(x = x, y = y)
+        val listBeforeRemove = active.values.toList()
+        val idx = listBeforeRemove.indexOfFirst { it.pointerId == safeId }.coerceAtLeast(0)
+        val action = if (listBeforeRemove.size == 1) {
+            ACTION_UP
+        } else {
+            ACTION_POINTER_UP or (idx shl ACTION_POINTER_INDEX_SHIFT)
+        }
+        val frame = TouchFrame(
+            downTime = currentDownTime,
+            eventTime = eventTime,
+            action = action,
+            pointers = listBeforeRemove
+        )
+        active.remove(safeId)
+        if (active.isEmpty()) {
+            currentDownTime = 0L
+        }
+        return frame
+    }
+
+    @Synchronized
+    fun releaseAll(eventTime: Long): List<TouchFrame> {
+        if (active.isEmpty()) return emptyList()
+        val frames = mutableListOf<TouchFrame>()
+        val ids = active.keys.toList().reversed()
+        for (id in ids) {
+            val snap = active[id] ?: continue
+            pointerUp(id, snap.x, snap.y, eventTime)?.let { frames.add(it) }
+        }
+        return frames
+    }
+
+    companion object {
+        // Constants match android.view.MotionEvent exactly so JVM unit tests run without Robolectric
+        const val ACTION_DOWN = 0
+        const val ACTION_UP = 1
+        const val ACTION_MOVE = 2
+        const val ACTION_POINTER_DOWN = 5
+        const val ACTION_POINTER_UP = 6
+        const val ACTION_MASK = 0xFF
+        const val ACTION_POINTER_INDEX_MASK = 0xFF00
+        const val ACTION_POINTER_INDEX_SHIFT = 8
+        const val MAX_POINTER_ID = 15
+    }
+}
+
+/**
+ * Low-latency unified multi-touch & key injection via Shizuku Binder IPC wrapping
+ * android.hardware.input.IInputManager.
+ *
+ * Uses a single-threaded executor (`touchExecutor`, mirroring GG Game Space's
+ * `notifyTouchGeneratedThreadPool`) and [MultiTouchFrameTracker] so concurrent pass-through
+ * holds, swipes, and release macros NEVER cancel each other's active pointer streams.
  */
 class ShizukuTouchDispatcher : TouchDispatcher {
 
@@ -39,13 +174,13 @@ class ShizukuTouchDispatcher : TouchDispatcher {
     @Volatile
     private var cachedInjectMethod: Method? = null
 
-    private data class DownPointerState(
-        val downTime: Long,
-        var x: Float,
-        var y: Float
-    )
-
-    private val activePointers = ConcurrentHashMap<Int, DownPointerState>()
+    private val frameTracker = MultiTouchFrameTracker()
+    private val touchExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GGTouchManagerPool").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY - 1
+        }
+    }
 
     override fun isReady(): Boolean {
         return try {
@@ -57,48 +192,88 @@ class ShizukuTouchDispatcher : TouchDispatcher {
     }
 
     override fun forceReleaseAllPointers() {
-        val entries = activePointers.entries.toList()
-        entries.forEach { (pid, state) ->
-            activePointers.remove(pid)
-            runCatching {
-                injectEvent(
-                    buildPointerMotionEvent(
-                        downTime = state.downTime,
-                        eventTime = SystemClock.uptimeMillis(),
-                        action = MotionEvent.ACTION_UP,
-                        x = state.x,
-                        y = state.y,
-                        pointerId = pid
-                    )
-                )
-            }
+        touchExecutor.execute {
+            val frames = frameTracker.releaseAll(SystemClock.uptimeMillis())
+            frames.forEach { injectFrameSync(it) }
         }
     }
 
     /**
-     * Live pass-through forwarding stream (separate synthetic pointer ID from macros and user fingers).
-     * Never blocks the UI/touch thread when called from a worker queue.
+     * Live GG-style pass-through forwarding stream serialized onto the single TouchManager thread.
+     * Merges seamlessly with any active macro/release pointer IDs in the same MotionEvent frame.
      */
+    fun forwardPointerDownAsync(pointerId: Int, x: Float, y: Float, onResult: ((Boolean, Long) -> Unit)? = null) {
+        val startNs = System.nanoTime()
+        touchExecutor.execute {
+            if (!isReady()) {
+                onResult?.invoke(false, 0L)
+                return@execute
+            }
+            val frame = frameTracker.pointerDown(pointerId, x, y, SystemClock.uptimeMillis())
+            val ok = injectFrameSync(frame)
+            if (!ok) {
+                frameTracker.pointerUp(pointerId, x, y, SystemClock.uptimeMillis())
+            }
+            val latMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            onResult?.invoke(ok, latMs)
+        }
+    }
+
+    fun forwardPointerMoveAsync(pointerId: Int, x: Float, y: Float) {
+        touchExecutor.execute {
+            if (!isReady()) return@execute
+            val frame = frameTracker.pointerMove(pointerId, x, y, SystemClock.uptimeMillis()) ?: return@execute
+            injectFrameSync(frame)
+        }
+    }
+
+    fun forwardPointerUpAsync(pointerId: Int, x: Float, y: Float, onResult: ((Boolean, Long) -> Unit)? = null) {
+        val startNs = System.nanoTime()
+        touchExecutor.execute {
+            if (!isReady()) {
+                frameTracker.pointerUp(pointerId, x, y, SystemClock.uptimeMillis())
+                onResult?.invoke(false, 0L)
+                return@execute
+            }
+            val frame = frameTracker.pointerUp(pointerId, x, y, SystemClock.uptimeMillis())
+            val ok = if (frame != null) injectFrameSync(frame) else false
+            val latMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            onResult?.invoke(ok, latMs)
+        }
+    }
+
+    // Synchronous wrappers kept for callers already running inside a background worker coroutine
     fun forwardPointerDown(pointerId: Int, x: Float, y: Float): Boolean {
         if (!isReady()) return false
-        val downTime = SystemClock.uptimeMillis()
-        val ok = injectEvent(buildPointerMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, pointerId))
-        if (ok) {
-            activePointers[pointerId] = DownPointerState(downTime, x, y)
+        return runOnTouchThread {
+            val frame = frameTracker.pointerDown(pointerId, x, y, SystemClock.uptimeMillis())
+            val ok = injectFrameSync(frame)
+            if (!ok) {
+                frameTracker.pointerUp(pointerId, x, y, SystemClock.uptimeMillis())
+            }
+            ok
         }
-        return ok
     }
 
     fun forwardPointerMove(pointerId: Int, x: Float, y: Float): Boolean {
-        val state = activePointers[pointerId] ?: return false
-        state.x = x
-        state.y = y
-        return injectEvent(buildPointerMotionEvent(state.downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y, pointerId))
+        if (!isReady()) return false
+        return runOnTouchThread {
+            val frame = frameTracker.pointerMove(pointerId, x, y, SystemClock.uptimeMillis()) ?: return@runOnTouchThread false
+            injectFrameSync(frame)
+        }
     }
 
     fun forwardPointerUp(pointerId: Int, x: Float, y: Float): Boolean {
-        val state = activePointers.remove(pointerId) ?: return false
-        return injectEvent(buildPointerMotionEvent(state.downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, pointerId))
+        return runOnTouchThread {
+            val frame = frameTracker.pointerUp(pointerId, x, y, SystemClock.uptimeMillis()) ?: return@runOnTouchThread false
+            injectFrameSync(frame)
+        }
+    }
+
+    private fun runOnTouchThread(block: () -> Boolean): Boolean {
+        return runCatching {
+            touchExecutor.submit(block).get()
+        }.getOrDefault(false)
     }
 
     /**
@@ -162,34 +337,30 @@ class ShizukuTouchDispatcher : TouchDispatcher {
         }.getOrNull()
     }
 
-    private fun buildPointerMotionEvent(
-        downTime: Long,
-        eventTime: Long,
-        action: Int,
-        x: Float,
-        y: Float,
-        pointerId: Int
-    ): MotionEvent {
-        val safeId = pointerId.coerceIn(0, 15)
-        val props = arrayOf(
+    private fun injectFrameSync(frame: MultiTouchFrameTracker.TouchFrame): Boolean {
+        if (frame.pointers.isEmpty()) return false
+        val (manager, method) = ensureInputManager() ?: return false
+        val count = frame.pointers.size
+        val props = Array(count) { i ->
             MotionEvent.PointerProperties().apply {
-                id = safeId
+                id = frame.pointers[i].pointerId
                 toolType = MotionEvent.TOOL_TYPE_FINGER
             }
-        )
-        val coords = arrayOf(
+        }
+        val coords = Array(count) { i ->
+            val p = frame.pointers[i]
             MotionEvent.PointerCoords().apply {
-                this.x = x
-                this.y = y
-                pressure = 1.0f
-                size = 1.0f
+                x = p.x
+                y = p.y
+                pressure = p.pressure
+                size = p.size
             }
-        )
-        return MotionEvent.obtain(
-            downTime,
-            eventTime,
-            action,
-            1,
+        }
+        val event = MotionEvent.obtain(
+            frame.downTime,
+            frame.eventTime,
+            frame.action,
+            count,
             props,
             coords,
             0,
@@ -201,10 +372,6 @@ class ShizukuTouchDispatcher : TouchDispatcher {
             InputDevice.SOURCE_TOUCHSCREEN,
             0
         )
-    }
-
-    private fun injectEvent(event: MotionEvent): Boolean {
-        val (manager, method) = ensureInputManager() ?: return false
         return try {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             // Mode 0 = INJECT_INPUT_EVENT_MODE_ASYNC for zero-stall gaming performance
@@ -221,19 +388,16 @@ class ShizukuTouchDispatcher : TouchDispatcher {
 
     override suspend fun dispatchTap(x: Float, y: Float, durationMs: Long, pointerId: Int): Boolean {
         if (!isReady()) return false
-        val downTime = SystemClock.uptimeMillis()
-        if (!injectEvent(buildPointerMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, pointerId))) {
+        if (!forwardPointerDown(pointerId, x, y)) {
             return false
         }
-        activePointers[pointerId] = DownPointerState(downTime, x, y)
         try {
             val holdMs = durationMs.coerceIn(12L, 400L)
             delay(holdMs)
             return true
         } finally {
-            activePointers.remove(pointerId)
             withContext(NonCancellable) {
-                injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, pointerId))
+                forwardPointerUp(pointerId, x, y)
             }
         }
     }
@@ -245,25 +409,22 @@ class ShizukuTouchDispatcher : TouchDispatcher {
         holdSignal: CompletableDeferred<Unit>
     ): Boolean {
         if (!isReady()) return false
-        val downTime = SystemClock.uptimeMillis()
-        if (!injectEvent(buildPointerMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, pointerId))) {
+        if (!forwardPointerDown(pointerId, x, y)) {
             return false
         }
-        activePointers[pointerId] = DownPointerState(downTime, x, y)
         try {
             while (!holdSignal.isCompleted && currentCoroutineContext().isActive) {
                 withTimeoutOrNull(220L) { holdSignal.await() }
                 if (!holdSignal.isCompleted && currentCoroutineContext().isActive) {
-                    if (!injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y, pointerId))) {
+                    if (!forwardPointerMove(pointerId, x, y)) {
                         return false
                     }
                 }
             }
             return true
         } finally {
-            activePointers.remove(pointerId)
             withContext(NonCancellable) {
-                injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, pointerId))
+                forwardPointerUp(pointerId, x, y)
             }
         }
     }
@@ -279,15 +440,13 @@ class ShizukuTouchDispatcher : TouchDispatcher {
         if (!isReady()) return false
         val safeDuration = durationMs.coerceIn(20L, 10_000L)
         val steps = (safeDuration / 8L).toInt().coerceIn(6, 90)
-        val downTime = SystemClock.uptimeMillis()
         val startMono = SystemClock.elapsedRealtime()
         var currentX = x1
         var currentY = y1
 
-        if (!injectEvent(buildPointerMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, pointerId))) {
+        if (!forwardPointerDown(pointerId, x1, y1)) {
             return false
         }
-        activePointers[pointerId] = DownPointerState(downTime, x1, y1)
 
         try {
             for (i in 1 until steps) {
@@ -300,8 +459,7 @@ class ShizukuTouchDispatcher : TouchDispatcher {
                 val wait = targetTime - SystemClock.elapsedRealtime()
                 if (wait > 0) delay(wait)
 
-                activePointers[pointerId]?.apply { x = curX; y = curY }
-                if (!injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, curX, curY, pointerId))) {
+                if (!forwardPointerMove(pointerId, curX, curY)) {
                     return false
                 }
             }
@@ -311,9 +469,8 @@ class ShizukuTouchDispatcher : TouchDispatcher {
             currentY = y2
             return true
         } finally {
-            activePointers.remove(pointerId)
             withContext(NonCancellable) {
-                injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, currentX, currentY, pointerId))
+                forwardPointerUp(pointerId, currentX, currentY)
             }
         }
     }
@@ -322,15 +479,13 @@ class ShizukuTouchDispatcher : TouchDispatcher {
         if (!isReady()) return false
         val safeDuration = step.durationMs.coerceIn(20L, 10_000L)
         val samples = (safeDuration / 8L).toInt().coerceIn(8, 110)
-        val downTime = SystemClock.uptimeMillis()
         val startMono = SystemClock.elapsedRealtime()
         var currentX = step.startX
         var currentY = step.startY
 
-        if (!injectEvent(buildPointerMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, step.startX, step.startY, pointerId))) {
+        if (!forwardPointerDown(pointerId, step.startX, step.startY)) {
             return false
         }
-        activePointers[pointerId] = DownPointerState(downTime, step.startX, step.startY)
 
         try {
             for (i in 1 until samples) {
@@ -352,8 +507,7 @@ class ShizukuTouchDispatcher : TouchDispatcher {
                 val wait = targetTime - SystemClock.elapsedRealtime()
                 if (wait > 0) delay(wait)
 
-                activePointers[pointerId]?.apply { x = curX; y = curY }
-                if (!injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, curX, curY, pointerId))) {
+                if (!forwardPointerMove(pointerId, curX, curY)) {
                     return false
                 }
             }
@@ -363,9 +517,8 @@ class ShizukuTouchDispatcher : TouchDispatcher {
             currentY = step.endY
             return true
         } finally {
-            activePointers.remove(pointerId)
             withContext(NonCancellable) {
-                injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, currentX, currentY, pointerId))
+                forwardPointerUp(pointerId, currentX, currentY)
             }
         }
     }
@@ -378,15 +531,13 @@ class ShizukuTouchDispatcher : TouchDispatcher {
         if (!isReady()) return false
         val safeDuration = step.durationMs.coerceIn(20L, 10_000L)
         val samples = (safeDuration / 8L).toInt().coerceIn(8, 110)
-        val downTime = SystemClock.uptimeMillis()
         val startMono = SystemClock.elapsedRealtime()
         var currentX = step.startX
         var currentY = step.startY
 
-        if (!injectEvent(buildPointerMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, step.startX, step.startY, pointerId))) {
+        if (!forwardPointerDown(pointerId, step.startX, step.startY)) {
             return false
         }
-        activePointers[pointerId] = DownPointerState(downTime, step.startX, step.startY)
 
         try {
             for (i in 1..samples) {
@@ -410,12 +561,11 @@ class ShizukuTouchDispatcher : TouchDispatcher {
                 }
                 currentX = curX
                 currentY = curY
-                activePointers[pointerId]?.apply { x = curX; y = curY }
                 val targetTime = startMono + (safeDuration * t).toLong()
                 val wait = targetTime - SystemClock.elapsedRealtime()
                 if (wait > 0) delay(wait)
 
-                if (!injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, curX, curY, pointerId))) {
+                if (!forwardPointerMove(pointerId, curX, curY)) {
                     return false
                 }
             }
@@ -423,16 +573,15 @@ class ShizukuTouchDispatcher : TouchDispatcher {
             while (!holdSignal.isCompleted && currentCoroutineContext().isActive) {
                 withTimeoutOrNull(220L) { holdSignal.await() }
                 if (!holdSignal.isCompleted && currentCoroutineContext().isActive) {
-                    if (!injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, currentX, currentY, pointerId))) {
+                    if (!forwardPointerMove(pointerId, currentX, currentY)) {
                         return false
                     }
                 }
             }
             return true
         } finally {
-            activePointers.remove(pointerId)
             withContext(NonCancellable) {
-                injectEvent(buildPointerMotionEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, currentX, currentY, pointerId))
+                forwardPointerUp(pointerId, currentX, currentY)
             }
         }
     }

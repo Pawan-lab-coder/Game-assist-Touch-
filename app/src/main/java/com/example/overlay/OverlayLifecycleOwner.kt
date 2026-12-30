@@ -187,7 +187,8 @@ object OverlayWindowFactory {
         y: Int = 0,
         width: Int = WindowManager.LayoutParams.WRAP_CONTENT,
         height: Int = WindowManager.LayoutParams.WRAP_CONTENT,
-        touchable: Boolean = true
+        touchable: Boolean = true,
+        windowAlpha: Float = 1.0f
     ): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -208,6 +209,7 @@ object OverlayWindowFactory {
             gravity = Gravity.TOP or Gravity.START
             this.x = x
             this.y = y
+            this.alpha = windowAlpha.coerceIn(0.1f, 1.0f)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES

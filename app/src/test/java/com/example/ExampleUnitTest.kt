@@ -25,6 +25,7 @@ import com.example.engine.BezierMath
 import com.example.engine.ConfigIssueCode
 import com.example.engine.EffectiveTriggerAction
 import com.example.engine.GesturePathProcessor
+import com.example.engine.MultiTouchFrameTracker
 import com.example.engine.PointerReleaseCoordinator
 import com.example.engine.RawTouchSample
 import com.example.engine.TapNodeTimingMode
@@ -638,5 +639,57 @@ class ExampleUnitTest {
         assertTrue(inspectJson.contains("passThrough"))
         assertTrue(inspectJson.contains("blockTouch"))
         assertTrue(inspectJson.contains("clickAfterRelease"))
+    }
+
+    @Test
+    fun `multi touch frame tracker merges concurrent pointers without cancelling active holds`() {
+        val tracker = MultiTouchFrameTracker()
+        assertEquals(0, tracker.activeCount())
+
+        // 1st finger down -> ACTION_DOWN with 1 pointer
+        val f1 = tracker.pointerDown(pointerId = 1, x = 200f, y = 400f, eventTime = 1000L)
+        assertEquals(MultiTouchFrameTracker.ACTION_DOWN, f1.actionMasked)
+        assertEquals(1000L, f1.downTime)
+        assertEquals(1, f1.pointers.size)
+        assertEquals(1, f1.pointers[0].pointerId)
+
+        // 2nd finger down (lower id 0) -> ACTION_POINTER_DOWN with pointerCount == 2 and shared downTime
+        val f2 = tracker.pointerDown(pointerId = 0, x = 800f, y = 300f, eventTime = 1016L)
+        assertEquals(MultiTouchFrameTracker.ACTION_POINTER_DOWN, f2.actionMasked)
+        assertEquals(1000L, f2.downTime)
+        assertEquals(2, f2.pointers.size)
+        assertEquals(0, f2.actionIndex) // TreeMap sorts id 0 before id 1
+        assertEquals(listOf(0, 1), f2.pointers.map { it.pointerId })
+
+        // Move finger 1 -> ACTION_MOVE preserving BOTH active pointers with updated coords
+        val f3 = tracker.pointerMove(pointerId = 1, x = 250f, y = 420f, eventTime = 1032L)!!
+        assertEquals(MultiTouchFrameTracker.ACTION_MOVE, f3.actionMasked)
+        assertEquals(1000L, f3.downTime)
+        assertEquals(2, f3.pointers.size)
+        assertEquals(800f, f3.pointers[0].x, 0.01f)
+        assertEquals(250f, f3.pointers[1].x, 0.01f)
+        assertEquals(420f, f3.pointers[1].y, 0.01f)
+
+        // Lift finger 1 (non-last) -> ACTION_POINTER_UP with pointerCount == 2 (finger 0 stays active!)
+        val f4 = tracker.pointerUp(pointerId = 1, x = 250f, y = 420f, eventTime = 1050L)!!
+        assertEquals(MultiTouchFrameTracker.ACTION_POINTER_UP, f4.actionMasked)
+        assertEquals(1, f4.actionIndex)
+        assertEquals(2, f4.pointers.size)
+        assertEquals(setOf(0), tracker.activePointerIds())
+
+        // Lift last finger 0 -> ACTION_UP with pointerCount == 1
+        val f5 = tracker.pointerUp(pointerId = 0, x = 810f, y = 310f, eventTime = 1080L)!!
+        assertEquals(MultiTouchFrameTracker.ACTION_UP, f5.actionMasked)
+        assertEquals(1, f5.pointers.size)
+        assertEquals(0, tracker.activeCount())
+
+        // releaseAll lifts multiple active pointers in ACTION_POINTER_UP -> ACTION_UP sequence
+        tracker.pointerDown(pointerId = 2, x = 10f, y = 20f, eventTime = 2000L)
+        tracker.pointerDown(pointerId = 5, x = 30f, y = 40f, eventTime = 2010L)
+        val released = tracker.releaseAll(eventTime = 2050L)
+        assertEquals(2, released.size)
+        assertEquals(MultiTouchFrameTracker.ACTION_POINTER_UP, released[0].actionMasked)
+        assertEquals(MultiTouchFrameTracker.ACTION_UP, released[1].actionMasked)
+        assertEquals(0, tracker.activeCount())
     }
 }

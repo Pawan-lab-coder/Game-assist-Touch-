@@ -3,13 +3,21 @@ package com.example.overlay
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,7 +27,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -27,7 +34,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -46,8 +52,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -58,15 +62,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,38 +89,39 @@ import com.example.engine.TouchAssistAccessibilityService
 import com.example.engine.TouchModeContract
 import com.example.engine.TriggerDispatchBadge
 import com.example.ui.theme.GameAssistOverlayTheme
+import com.example.ui.theme.HolographicOverlayColorScheme
 import com.example.ui.theme.MonoTypography
 import com.example.ui.theme.OverlayDragHandleHeader
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 // [BLOCK: OVERLAY_TRIGGER_ENGINE]
 /**
- * Manages strictly isolated floating OverlayTriggerEntity buttons with:
- * - True pointerId-keyed multi-touch input (FLAG_SPLIT_TOUCH | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL).
- * - Non-blocking PASS_THROUGH forwarding via InputDispatchRouter on separate synthetic pointer IDs
- *   (no FLAG_NOT_TOUCHABLE toggling hacks that freeze or swallow underlying touch streams).
- * - Per-trigger UUID, explicit TouchPolicy (PASS_THROUGH / BLOCK_TOUCH), ReleaseMode (NONE /
- *   CLICK_AFTER_RELEASE / SWIPE_AFTER_RELEASE / MACRO_ON_RELEASE), independent press/release
- *   actions, debounceMs, releaseDelayMs, and AUTO / SHZ / A11Y dispatch mode selector.
- * - Live compact backend status badge (SHZ / A11Y / ERR + ms latency).
+ * GG Game Space (`BaseFloatingWindow` / `FloatingWindowManager`) style trigger controller:
+ * - Active floating trigger buttons use lightweight native Android [FloatingTriggerView]
+ *   (FrameLayout + GradientDrawable + direct `onTouchEvent`) for ZERO Compose recomposition lag
+ *   and exact multi-touch `pointerId` dispatch with true screen coordinates (`getRawX(idx)`).
+ * - Enforces Android 12+ `WindowManager.LayoutParams.alpha <= 0.78f` on PASS_THROUGH play-mode
+ *   windows so the OS never treats the button as an obscuring overlay.
+ * - Uses Compose ONLY for the Edit Mode customization popover.
  */
 class TriggerOverlayController(
     private val context: Context,
     private val windowManager: WindowManager,
     private val dualTouchEngine: DualTouchEngine,
     private val inputDispatchRouter: InputDispatchRouter,
-    @Suppress("unused") private val serviceScope: CoroutineScope,
+    private val serviceScope: CoroutineScope,
     private val onUpdateTrigger: (OverlayTriggerEntity) -> Unit,
     private val onDeleteTrigger: (Long) -> Unit,
     private val onCreateQuickSimulation: () -> Unit
 ) {
     private data class TriggerWindowSlot(
-        val triggerState: MutableState<OverlayTriggerEntity>,
-        val view: ComposeView,
-        val owner: OverlayLifecycleOwner,
+        @Volatile var trigger: OverlayTriggerEntity,
+        val view: FloatingTriggerView,
         val params: WindowManager.LayoutParams
     )
 
@@ -141,11 +141,53 @@ class TriggerOverlayController(
     private var availableSimulationsState by mutableStateOf<List<SimulationWithSteps>>(emptyList())
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var routerBadgeJob: Job? = null
+
+    init {
+        routerBadgeJob = serviceScope.launch {
+            inputDispatchRouter.routerState.collect { snapshot ->
+                mainHandler.post {
+                    slots.values.forEach { slot ->
+                        val badge = snapshot.badgesByTriggerId[slot.trigger.stableTriggerId]
+                        slot.view.updateVisual(
+                            trigger = slot.trigger,
+                            isEditMode = editModeState,
+                            isSelected = editModeState && editingTriggerState?.id == slot.trigger.id,
+                            badge = badge,
+                            volPressed = volumePressedStates[slot.trigger.id] == true,
+                            volArmed = volumeArmedStates[slot.trigger.id] == true
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     fun setVolumeVisualState(triggerId: Long, pressed: Boolean, armed: Boolean) {
         mainHandler.post {
             volumePressedStates[triggerId] = pressed
             volumeArmedStates[triggerId] = armed
+            slots[triggerId]?.let { slot ->
+                slot.view.updateVisual(
+                    trigger = slot.trigger,
+                    isEditMode = editModeState,
+                    isSelected = editModeState && editingTriggerState?.id == slot.trigger.id,
+                    badge = inputDispatchRouter.routerState.value.badgesByTriggerId[slot.trigger.stableTriggerId],
+                    volPressed = pressed,
+                    volArmed = armed
+                )
+            }
+        }
+    }
+
+    private fun computeWindowAlpha(trigger: OverlayTriggerEntity, isEditMode: Boolean): Float {
+        if (isEditMode) return 0.96f
+        val requested = trigger.alpha.coerceIn(0.15f, 1f)
+        // Android 12+ blocks pass-through touches when WindowManager.LayoutParams.alpha > 0.8f
+        return if (trigger.touchPolicy == TouchPolicy.PASS_THROUGH) {
+            minOf(requested, ANDROID_12_MAX_SAFE_ALPHA)
+        } else {
+            requested
         }
     }
 
@@ -165,15 +207,16 @@ class TriggerOverlayController(
         val toRemove = slots.keys.filter { it !in desiredIds }
         toRemove.forEach { removeSlot(it) }
 
+        val badgeMap = inputDispatchRouter.routerState.value.badgesByTriggerId
+
         desiredTriggers.forEach { trigger ->
             val existing = slots[trigger.id]
             if (existing == null) {
                 createSlot(trigger)
             } else {
-                if (existing.triggerState.value != trigger) {
-                    existing.triggerState.value = trigger
-                }
-                val sizePx = WindowMetricsHelper.dpToPx(context, trigger.sizeDp.coerceIn(24f, 96f))
+                existing.trigger = trigger
+                existing.view.bindTrigger(trigger)
+                val sizePx = WindowMetricsHelper.dpToPx(context, trigger.sizeDp.coerceIn(28f, 96f))
                 val metrics = WindowMetricsHelper.computeOverlayScreenMetrics(context)
                 val (cx, cy) = WindowMetricsHelper.clampPosition(trigger.xPos, trigger.yPos, sizePx, sizePx, metrics)
                 val shouldBeTouchable = isEditMode || trigger.supportsTouchInput
@@ -182,19 +225,30 @@ class TriggerOverlayController(
                 } else {
                     existing.params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 }
+                val nextAlpha = computeWindowAlpha(trigger, isEditMode)
                 val flagsChanged = nextFlags != existing.params.flags
+                val alphaChanged = abs(existing.params.alpha - nextAlpha) > 0.01f
                 val geometryChanged = existing.params.x != cx ||
                     existing.params.y != cy ||
                     existing.params.width != sizePx ||
                     existing.params.height != sizePx
-                if (flagsChanged || geometryChanged) {
+                if (flagsChanged || alphaChanged || geometryChanged) {
                     existing.params.x = cx
                     existing.params.y = cy
                     existing.params.width = sizePx
                     existing.params.height = sizePx
                     existing.params.flags = nextFlags
-                    layoutUpdater.scheduleUpdate(existing.view, existing.params, forceImmediate = flagsChanged)
+                    existing.params.alpha = nextAlpha
+                    layoutUpdater.scheduleUpdate(existing.view, existing.params, forceImmediate = flagsChanged || alphaChanged)
                 }
+                existing.view.updateVisual(
+                    trigger = trigger,
+                    isEditMode = isEditMode,
+                    isSelected = isEditMode && editingTriggerState?.id == trigger.id,
+                    badge = badgeMap[trigger.stableTriggerId],
+                    volPressed = volumePressedStates[trigger.id] == true,
+                    volArmed = volumeArmedStates[trigger.id] == true
+                )
             }
         }
 
@@ -209,9 +263,6 @@ class TriggerOverlayController(
     }
 
     fun onConfigurationChanged(newConfig: Configuration) {
-        slots.values.forEach { slot ->
-            OverlayWindowFactory.dispatchConfigChangeSafe(slot.view, newConfig)
-        }
         OverlayWindowFactory.dispatchConfigChangeSafe(popoverView, newConfig)
         themeEpochState++
         clampAllToScreenBounds()
@@ -243,7 +294,7 @@ class TriggerOverlayController(
     fun clampAllToScreenBounds() {
         val metrics = WindowMetricsHelper.computeOverlayScreenMetrics(context)
         slots.values.forEach { slot ->
-            val sizePx = WindowMetricsHelper.dpToPx(context, slot.triggerState.value.sizeDp.coerceIn(24f, 96f))
+            val sizePx = WindowMetricsHelper.dpToPx(context, slot.trigger.sizeDp.coerceIn(28f, 96f))
             val (nx, ny) = WindowMetricsHelper.clampPosition(slot.params.x, slot.params.y, sizePx, sizePx, metrics)
             slot.params.x = nx
             slot.params.y = ny
@@ -262,13 +313,15 @@ class TriggerOverlayController(
     }
 
     fun dismissAll() {
+        routerBadgeJob?.cancel()
+        routerBadgeJob = null
         slots.keys.toList().forEach { removeSlot(it) }
         dismissPopover()
         layoutUpdater.cancelAll()
     }
 
     private fun createSlot(trigger: OverlayTriggerEntity) {
-        val sizePx = WindowMetricsHelper.dpToPx(context, trigger.sizeDp.coerceIn(24f, 96f))
+        val sizePx = WindowMetricsHelper.dpToPx(context, trigger.sizeDp.coerceIn(28f, 96f))
         val metrics = WindowMetricsHelper.computeOverlayScreenMetrics(context)
         val (cx, cy) = WindowMetricsHelper.clampPosition(trigger.xPos, trigger.yPos, sizePx, sizePx, metrics)
 
@@ -277,21 +330,20 @@ class TriggerOverlayController(
             y = cy,
             width = sizePx,
             height = sizePx,
-            touchable = editModeState || trigger.supportsTouchInput
+            touchable = editModeState || trigger.supportsTouchInput,
+            windowAlpha = computeWindowAlpha(trigger, editModeState)
         )
-        val triggerState = mutableStateOf(trigger)
-        val owner = OverlayLifecycleOwner().apply { performRestore(null) }
-        val view = ComposeView(context).apply {
-            owner.attachToView(this)
-            setContent {
-                GameAssistOverlayTheme(themeEpoch = themeEpochState) {
-                    TriggerButtonContent(triggerId = trigger.id)
-                }
-            }
-        }
-        slots[trigger.id] = TriggerWindowSlot(triggerState, view, owner, params)
+        val view = FloatingTriggerView(context, trigger)
+        view.updateVisual(
+            trigger = trigger,
+            isEditMode = editModeState,
+            isSelected = editModeState && editingTriggerState?.id == trigger.id,
+            badge = inputDispatchRouter.routerState.value.badgesByTriggerId[trigger.stableTriggerId],
+            volPressed = volumePressedStates[trigger.id] == true,
+            volArmed = volumeArmedStates[trigger.id] == true
+        )
+        slots[trigger.id] = TriggerWindowSlot(trigger, view, params)
         windowManager.addView(view, params)
-        owner.onStart()
     }
 
     private fun removeSlot(triggerId: Long) {
@@ -301,7 +353,6 @@ class TriggerOverlayController(
         dualTouchEngine.stopJob("trigger_$triggerId")
         layoutUpdater.clearView(slot.view)
         OverlayWindowFactory.removeViewSafe(windowManager, slot.view)
-        slot.owner.onDestroy()
     }
 
     private fun moveSlotToExact(triggerId: Long, targetX: Int, targetY: Int) {
@@ -328,259 +379,284 @@ class TriggerOverlayController(
         layoutUpdater.scheduleUpdate(view, params)
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    @OptIn(ExperimentalComposeUiApi::class)
-    @Composable
-    private fun TriggerButtonContent(triggerId: Long) {
-        val slot = slots[triggerId] ?: return
-        val trigger = slot.triggerState.value
-        val isEdit = editModeState
-        val touchSlop = remember { ViewConfiguration.get(context).scaledTouchSlop }
-        val colors = MaterialTheme.colorScheme
+    /**
+     * Exact screen-coordinate helper handling cutouts/status bars across API 24-36+.
+     */
+    private fun extractRawScreenCoords(event: MotionEvent, pointerIndex: Int): Pair<Float, Float> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            event.getRawX(pointerIndex) to event.getRawY(pointerIndex)
+        } else {
+            val offsetX = event.rawX - event.x
+            val offsetY = event.rawY - event.y
+            (event.getX(pointerIndex) + offsetX) to (event.getY(pointerIndex) + offsetY)
+        }
+    }
 
-        var downRawX by remember { mutableFloatStateOf(0f) }
-        var downRawY by remember { mutableFloatStateOf(0f) }
-        var dragOffsetX by remember { mutableFloatStateOf(0f) }
-        var dragOffsetY by remember { mutableFloatStateOf(0f) }
-        var dragging by remember { mutableStateOf(false) }
+    /**
+     * Native GG Game Space (`BaseFloatingWindow`) style trigger view.
+     * Bypasses Compose touch dispatch entirely in Play Mode for zero-latency multi-touch gaming.
+     */
+    @SuppressLint("ViewConstructor")
+    private inner class FloatingTriggerView(
+        context: Context,
+        private var currentTrigger: OverlayTriggerEntity
+    ) : FrameLayout(context) {
 
-        // Per-trigger independent active pointerId tracking map (never cancels other fingers)
-        val activePointerIds = remember(trigger.stableTriggerId) { mutableStateMapOf<Int, Boolean>() }
+        private val bgDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+        }
+        private val labelView = TextView(context).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        private val statusView = TextView(context).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private val activePointers = mutableSetOf<Int>()
 
-        LaunchedEffect(isEdit, trigger.stableTriggerId, trigger.touchPolicy, trigger.releaseMode) {
-            dragging = false
-            if (isEdit) {
-                activePointerIds.clear()
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var dragOffsetX = 0f
+        private var dragOffsetY = 0f
+        private var dragging = false
+
+        init {
+            background = bgDrawable
+            val stack = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                addView(labelView)
+                addView(statusView)
             }
+            addView(
+                stack,
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+            )
+            contentDescription = "Floating trigger ${currentTrigger.label}"
         }
 
-        val routerSnapshot by inputDispatchRouter.routerState.collectAsState()
-        val liveBadge: TriggerDispatchBadge = routerSnapshot.badgesByTriggerId[trigger.stableTriggerId]
-            ?: TriggerDispatchBadge(triggerId = trigger.stableTriggerId)
-
-        val volPressed = volumePressedStates[triggerId] == true
-        val volArmed = volumeArmedStates[triggerId] == true
-        val isHeld = activePointerIds.isNotEmpty() || liveBadge.isHeld || volPressed
-        val isReleaseArmed = liveBadge.releaseArmed || volArmed
-        val isSelected = isEdit && editingTriggerState?.id == trigger.id
-
-        val accentColor = when {
-            isSelected -> colors.secondary
-            liveBadge.backend == DispatchBackendTag.ERR -> colors.error
-            isHeld -> colors.tertiary
-            isReleaseArmed -> colors.secondary
-            trigger.touchPolicy == TouchPolicy.BLOCK_TOUCH -> colors.secondary
-            isEdit -> colors.primary
-            else -> colors.primary
+        fun bindTrigger(trigger: OverlayTriggerEntity) {
+            currentTrigger = trigger
+            contentDescription = "Floating trigger ${trigger.label}"
         }
 
-        val policyBadge = trigger.touchPolicy.shortCode
-        val compactStatusText by remember(liveBadge.backend, liveBadge.lastLatencyMs, isEdit, policyBadge, trigger.releaseMode) {
-            derivedStateOf {
-                when {
-                    isEdit && trigger.releaseMode != ReleaseMode.NONE -> "$policyBadge•REL"
-                    isEdit -> policyBadge
-                    liveBadge.backend != DispatchBackendTag.IDLE -> liveBadge.badgeText
-                    else -> policyBadge
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .alpha(if (isEdit) 0.96f else trigger.alpha.coerceIn(0.15f, 1f))
-                .clip(CircleShape)
-                .background(
-                    when {
-                        isHeld -> colors.tertiaryContainer.copy(alpha = 0.88f)
-                        isReleaseArmed -> colors.secondaryContainer.copy(alpha = 0.85f)
-                        else -> colors.surfaceContainerHigh.copy(alpha = 0.88f)
-                    }
-                )
-                .border(
-                    width = if (isEdit || isHeld || isReleaseArmed) 2.dp else 1.5.dp,
-                    color = accentColor,
-                    shape = CircleShape
-                )
-                .pointerInteropFilter { event ->
-                    val currentSlot = slots[triggerId] ?: return@pointerInteropFilter false
-                    val currentTrigger = currentSlot.triggerState.value
-                    val liveEditMode = editModeState
-                    val linkedSim = currentPresetState?.simulations?.firstOrNull {
-                        it.sequence.id == currentTrigger.linkedSimulationId
-                    }
-
-                    if (liveEditMode) {
-                        when (event.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
-                                downRawX = event.rawX
-                                downRawY = event.rawY
-                                dragOffsetX = event.rawX - currentSlot.params.x
-                                dragOffsetY = event.rawY - currentSlot.params.y
-                                dragging = false
-                                true
-                            }
-                            MotionEvent.ACTION_MOVE -> {
-                                if (!dragging && (abs(event.rawX - downRawX) > touchSlop || abs(event.rawY - downRawY) > touchSlop)) {
-                                    dragging = true
-                                }
-                                if (dragging) {
-                                    val nextX = (event.rawX - dragOffsetX).roundToInt()
-                                    val nextY = (event.rawY - dragOffsetY).roundToInt()
-                                    moveSlotToExact(triggerId, nextX, nextY)
-                                    val updated = currentTrigger.copy(
-                                        xPos = currentSlot.params.x,
-                                        yPos = currentSlot.params.y
-                                    )
-                                    currentSlot.triggerState.value = updated
-                                    if (editingTriggerState?.id == updated.id) {
-                                        editingTriggerState = updated
-                                    }
-                                }
-                                true
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                if (dragging) {
-                                    val updated = currentTrigger.copy(
-                                        xPos = currentSlot.params.x,
-                                        yPos = currentSlot.params.y
-                                    )
-                                    currentSlot.triggerState.value = updated
-                                    onUpdateTrigger(updated)
-                                    if (editingTriggerState?.id == updated.id) {
-                                        editingTriggerState = updated
-                                    }
-                                } else {
-                                    showPopover(currentTrigger)
-                                }
-                                dragging = false
-                                true
-                            }
-                            else -> false
-                        }
-                    } else {
-                        if (!currentTrigger.supportsTouchInput) return@pointerInteropFilter false
-
-                        val w = currentSlot.params.width.toFloat().coerceAtLeast(1f)
-                        val h = currentSlot.params.height.toFloat().coerceAtLeast(1f)
-                        val hitRadius = minOf(w, h) / 2f
-                        val actionIdx = event.actionIndex
-                        val pointerId = event.getPointerId(actionIdx)
-
-                        when (event.actionMasked) {
-                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                                val lx = event.getX(actionIdx)
-                                val ly = event.getY(actionIdx)
-                                // Pass corners cleanly outside circular hit area
-                                if (currentTrigger.touchPolicy == TouchPolicy.PASS_THROUGH &&
-                                    hypot(lx - w / 2f, ly - h / 2f) > hitRadius
-                                ) {
-                                    return@pointerInteropFilter false
-                                }
-                                val screenX = currentSlot.params.x + lx
-                                val screenY = currentSlot.params.y + ly
-                                activePointerIds[pointerId] = true
-                                inputDispatchRouter.onTriggerPointerDown(
-                                    trigger = currentTrigger,
-                                    pointerId = pointerId,
-                                    rawX = screenX,
-                                    rawY = screenY,
-                                    linkedSim = linkedSim
-                                )
-                                true
-                            }
-                            MotionEvent.ACTION_MOVE -> {
-                                // Forward only pointers that belong to THIS trigger without stealing other fingers
-                                for (i in 0 until event.pointerCount) {
-                                    val pid = event.getPointerId(i)
-                                    if (activePointerIds.containsKey(pid)) {
-                                        val screenX = currentSlot.params.x + event.getX(i)
-                                        val screenY = currentSlot.params.y + event.getY(i)
-                                        inputDispatchRouter.onTriggerPointerMove(
-                                            trigger = currentTrigger,
-                                            pointerId = pid,
-                                            rawX = screenX,
-                                            rawY = screenY
-                                        )
-                                    }
-                                }
-                                activePointerIds.isNotEmpty()
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                                if (activePointerIds.remove(pointerId) != null) {
-                                    val screenX = currentSlot.params.x + event.getX(actionIdx)
-                                    val screenY = currentSlot.params.y + event.getY(actionIdx)
-                                    inputDispatchRouter.onTriggerPointerUp(
-                                        trigger = currentTrigger,
-                                        pointerId = pointerId,
-                                        rawX = screenX,
-                                        rawY = screenY,
-                                        linkedSim = linkedSim
-                                    )
-                                }
-                                true
-                            }
-                            MotionEvent.ACTION_CANCEL -> {
-                                val tracked = activePointerIds.keys.toList()
-                                activePointerIds.clear()
-                                tracked.forEach { pid ->
-                                    val idx = event.findPointerIndex(pid)
-                                    val screenX = if (idx >= 0) currentSlot.params.x + event.getX(idx) else currentSlot.params.x + w / 2f
-                                    val screenY = if (idx >= 0) currentSlot.params.y + event.getY(idx) else currentSlot.params.y + h / 2f
-                                    inputDispatchRouter.onTriggerPointerCancel(
-                                        trigger = currentTrigger,
-                                        pointerId = pid,
-                                        rawX = screenX,
-                                        rawY = screenY
-                                    )
-                                }
-                                true
-                            }
-                            else -> false
-                        }
-                    }
-                },
-            contentAlignment = Alignment.Center
+        fun updateVisual(
+            trigger: OverlayTriggerEntity,
+            isEditMode: Boolean,
+            isSelected: Boolean,
+            badge: TriggerDispatchBadge?,
+            volPressed: Boolean,
+            volArmed: Boolean
         ) {
-            if (isEdit || isHeld || isReleaseArmed) {
-                val reticleDash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 4f), 0f) }
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val cx = size.width / 2f
-                    val cy = size.height / 2f
-                    val ringRadius = (size.minDimension / 2f) * 0.74f
-                    drawCircle(
-                        color = accentColor.copy(alpha = if (isHeld) 0.9f else 0.55f),
-                        radius = ringRadius,
-                        center = Offset(cx, cy),
-                        style = Stroke(width = if (isHeld) 2.5f else 1.5f, pathEffect = if (isHeld) null else reticleDash)
-                    )
-                    drawLine(accentColor.copy(alpha = 0.75f), Offset(cx - 10f, cy), Offset(cx + 10f, cy), 1.5f)
-                    drawLine(accentColor.copy(alpha = 0.75f), Offset(cx, cy - 10f), Offset(cx, cy + 10f), 1.5f)
-                }
+            currentTrigger = trigger
+            val scheme = HolographicOverlayColorScheme
+            val isHeld = activePointers.isNotEmpty() || badge?.isHeld == true || volPressed
+            val isReleaseArmed = badge?.releaseArmed == true || volArmed
+            val isErr = badge?.backend == DispatchBackendTag.ERR
+            val isShz = badge?.backend == DispatchBackendTag.SHZ
+
+            val accent = when {
+                isSelected -> scheme.secondary.toArgb()
+                isErr -> scheme.error.toArgb()
+                isHeld -> scheme.tertiary.toArgb()
+                isReleaseArmed -> scheme.secondary.toArgb()
+                trigger.touchPolicy == TouchPolicy.BLOCK_TOUCH -> scheme.secondary.toArgb()
+                else -> scheme.primary.toArgb()
+            }
+            val fill = when {
+                isHeld -> scheme.tertiaryContainer.copy(alpha = 0.88f).toArgb()
+                isReleaseArmed -> scheme.secondaryContainer.copy(alpha = 0.86f).toArgb()
+                else -> scheme.surfaceContainerHigh.copy(alpha = 0.86f).toArgb()
+            }
+            val strokeWidthPx = if (isEditMode || isHeld || isReleaseArmed) {
+                WindowMetricsHelper.dpToPx(context, 2.2f)
+            } else {
+                WindowMetricsHelper.dpToPx(context, 1.5f)
             }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = trigger.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = accentColor,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
-                Text(
-                    text = compactStatusText,
-                    style = MonoTypography.readoutSmall,
-                    color = when {
-                        liveBadge.backend == DispatchBackendTag.ERR -> colors.error
-                        liveBadge.backend == DispatchBackendTag.SHZ -> colors.tertiary
-                        liveBadge.backend == DispatchBackendTag.A11Y -> colors.primary
-                        else -> colors.onSurfaceVariant
-                    },
-                    maxLines = 1
-                )
+            bgDrawable.setColor(fill)
+            bgDrawable.setStroke(strokeWidthPx, accent)
+
+            labelView.text = trigger.label
+            labelView.setTextColor(accent)
+
+            val policyShort = trigger.touchPolicy.shortCode
+            statusView.text = when {
+                isEditMode && trigger.releaseMode != ReleaseMode.NONE -> "$policyShort•REL"
+                isEditMode -> policyShort
+                badge != null && badge.backend != DispatchBackendTag.IDLE -> badge.badgeText
+                else -> policyShort
+            }
+            statusView.setTextColor(
+                when {
+                    isErr -> scheme.error.toArgb()
+                    isShz -> scheme.tertiary.toArgb()
+                    badge?.backend == DispatchBackendTag.A11Y -> scheme.primary.toArgb()
+                    else -> scheme.onSurfaceVariant.toArgb()
+                }
+            )
+            invalidate()
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val slot = slots[currentTrigger.id] ?: return false
+            val liveTrigger = slot.trigger
+            val linkedSim = currentPresetState?.simulations?.firstOrNull {
+                it.sequence.id == liveTrigger.linkedSimulationId
+            }
+
+            if (editModeState) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        dragOffsetX = event.rawX - slot.params.x
+                        dragOffsetY = event.rawY - slot.params.y
+                        dragging = false
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!dragging && (abs(event.rawX - downRawX) > touchSlop || abs(event.rawY - downRawY) > touchSlop)) {
+                            dragging = true
+                        }
+                        if (dragging) {
+                            val nextX = (event.rawX - dragOffsetX).roundToInt()
+                            val nextY = (event.rawY - dragOffsetY).roundToInt()
+                            moveSlotToExact(liveTrigger.id, nextX, nextY)
+                            val updated = liveTrigger.copy(xPos = slot.params.x, yPos = slot.params.y)
+                            slot.trigger = updated
+                            currentTrigger = updated
+                            if (editingTriggerState?.id == updated.id) {
+                                editingTriggerState = updated
+                            }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (dragging) {
+                            val updated = liveTrigger.copy(xPos = slot.params.x, yPos = slot.params.y)
+                            slot.trigger = updated
+                            currentTrigger = updated
+                            onUpdateTrigger(updated)
+                            if (editingTriggerState?.id == updated.id) {
+                                editingTriggerState = updated
+                            }
+                        } else {
+                            showPopover(liveTrigger)
+                        }
+                        dragging = false
+                        return true
+                    }
+                }
+                return false
+            }
+
+            if (!liveTrigger.supportsTouchInput) return false
+
+            val w = width.toFloat().coerceAtLeast(1f)
+            val h = height.toFloat().coerceAtLeast(1f)
+            val hitRadius = minOf(w, h) / 2f
+            val actionIdx = event.actionIndex
+            val pointerId = event.getPointerId(actionIdx)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    val lx = event.getX(actionIdx)
+                    val ly = event.getY(actionIdx)
+                    // Pass corner touches cleanly outside the circular trigger ring
+                    if (liveTrigger.touchPolicy == TouchPolicy.PASS_THROUGH &&
+                        hypot(lx - w / 2f, ly - h / 2f) > hitRadius
+                    ) {
+                        return false
+                    }
+                    val (rawX, rawY) = extractRawScreenCoords(event, actionIdx)
+                    activePointers.add(pointerId)
+                    inputDispatchRouter.onTriggerPointerDown(
+                        trigger = liveTrigger,
+                        pointerId = pointerId,
+                        rawX = rawX,
+                        rawY = rawY,
+                        linkedSim = linkedSim
+                    )
+                    updateVisual(
+                        trigger = liveTrigger,
+                        isEditMode = false,
+                        isSelected = false,
+                        badge = inputDispatchRouter.routerState.value.badgesByTriggerId[liveTrigger.stableTriggerId],
+                        volPressed = volumePressedStates[liveTrigger.id] == true,
+                        volArmed = volumeArmedStates[liveTrigger.id] == true
+                    )
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    var handled = false
+                    for (i in 0 until event.pointerCount) {
+                        val pid = event.getPointerId(i)
+                        if (activePointers.contains(pid)) {
+                            val (rawX, rawY) = extractRawScreenCoords(event, i)
+                            inputDispatchRouter.onTriggerPointerMove(liveTrigger, pid, rawX, rawY)
+                            handled = true
+                        }
+                    }
+                    return handled
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    if (activePointers.remove(pointerId)) {
+                        val (rawX, rawY) = extractRawScreenCoords(event, actionIdx)
+                        inputDispatchRouter.onTriggerPointerUp(
+                            trigger = liveTrigger,
+                            pointerId = pointerId,
+                            rawX = rawX,
+                            rawY = rawY,
+                            linkedSim = linkedSim
+                        )
+                        updateVisual(
+                            trigger = liveTrigger,
+                            isEditMode = false,
+                            isSelected = false,
+                            badge = inputDispatchRouter.routerState.value.badgesByTriggerId[liveTrigger.stableTriggerId],
+                            volPressed = volumePressedStates[liveTrigger.id] == true,
+                            volArmed = volumeArmedStates[liveTrigger.id] == true
+                        )
+                        return true
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    val tracked = activePointers.toList()
+                    activePointers.clear()
+                    tracked.forEach { pid ->
+                        val idx = event.findPointerIndex(pid)
+                        val (rawX, rawY) = if (idx >= 0) {
+                            extractRawScreenCoords(event, idx)
+                        } else {
+                            (slot.params.x + w / 2f) to (slot.params.y + h / 2f)
+                        }
+                        inputDispatchRouter.onTriggerPointerCancel(liveTrigger, pid, rawX, rawY)
+                    }
+                    updateVisual(
+                        trigger = liveTrigger,
+                        isEditMode = false,
+                        isSelected = false,
+                        badge = inputDispatchRouter.routerState.value.badgesByTriggerId[liveTrigger.stableTriggerId],
+                        volPressed = volumePressedStates[liveTrigger.id] == true,
+                        volArmed = volumeArmedStates[liveTrigger.id] == true
+                    )
+                    return true
+                }
+                else -> return false
             }
         }
+
+        // Match Android accessibility requirement for custom views with onTouchEvent
+        override fun performClick(): Boolean = super.performClick()
     }
 
     private fun showPopover(trigger: OverlayTriggerEntity) {
@@ -658,7 +734,18 @@ class TriggerOverlayController(
         fun commitTriggerUpdate(next: OverlayTriggerEntity) {
             val sanitized = TouchModeContract.sanitizeTrigger(next)
             editingTriggerState = sanitized
-            slots[sanitized.id]?.triggerState?.value = sanitized
+            slots[sanitized.id]?.let { slot ->
+                slot.trigger = sanitized
+                slot.view.bindTrigger(sanitized)
+                slot.view.updateVisual(
+                    trigger = sanitized,
+                    isEditMode = editModeState,
+                    isSelected = true,
+                    badge = inputDispatchRouter.routerState.value.badgesByTriggerId[sanitized.stableTriggerId],
+                    volPressed = volumePressedStates[sanitized.id] == true,
+                    volArmed = volumeArmedStates[sanitized.id] == true
+                )
+            }
             onUpdateTrigger(sanitized)
         }
 
@@ -824,7 +911,7 @@ class TriggerOverlayController(
                     }
                     Text(
                         text = if (trigger.touchPolicy == TouchPolicy.PASS_THROUGH) {
-                            "Forwards this trigger's pointer on an isolated stream; other fingers never block."
+                            "Shizuku: unified multi-touch stream (zero blocking). Accessibility: forwards tap-through on lift."
                         } else {
                             "Consumes touches on this trigger button only; game screen stays free."
                         },
@@ -1043,16 +1130,16 @@ class TriggerOverlayController(
                         value = sizeDp,
                         onValueChange = { sizeDp = it },
                         onValueChangeFinished = {
-                            commitTriggerUpdate(trigger.copy(sizeDp = sizeDp.coerceIn(24f, 96f)))
+                            commitTriggerUpdate(trigger.copy(sizeDp = sizeDp.coerceIn(28f, 96f)))
                         },
-                        valueRange = 24f..96f,
+                        valueRange = 28f..96f,
                         modifier = Modifier.height(26.dp)
                     )
                 }
 
                 Column {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Opacity", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                        Text("Opacity (capped 78% in Pass-Through)", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                         Text("${(alpha * 100).roundToInt()}%", style = MonoTypography.readoutSmall, color = colors.tertiary)
                     }
                     Slider(
@@ -1338,5 +1425,10 @@ class TriggerOverlayController(
             }
             Switch(checked = checked, onCheckedChange = onCheckedChange)
         }
+    }
+
+    companion object {
+        // Android 12+ (API 31+) blocks pass-through touches if WindowManager alpha exceeds 0.8f
+        private const val ANDROID_12_MAX_SAFE_ALPHA = 0.78f
     }
 }

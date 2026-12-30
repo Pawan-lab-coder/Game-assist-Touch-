@@ -307,7 +307,13 @@ class InputDispatchRouter(
 
     /**
      * Handles ACTION_DOWN / ACTION_POINTER_DOWN for a specific [pointerId] belonging to [trigger].
-     * NEVER blocks the UI thread and NEVER cancels other fingers' streams.
+     *
+     * GG Game Space parity:
+     * - PASS_THROUGH forwards go DIRECTLY onto Shizuku's single-threaded TouchManager executor
+     *   using [MultiTouchFrameTracker], merging seamlessly with every active macro/other finger.
+     * - If Shizuku is NOT connected (Accessibility-only mode), we never silently swallow the
+     *   touch — on lift we forward the tap/hold through Accessibility to the exact screen (x, y)
+     *   so the underlying game button still responds.
      */
     fun onTriggerPointerDown(
         trigger: OverlayTriggerEntity,
@@ -359,19 +365,37 @@ class InputDispatchRouter(
         }
         syncPointerSnapshots()
 
-        // 1. PASS_THROUGH live forwarded pointer stream (separate synthetic pointer ID)
+        // 1. PASS_THROUGH live forwarded pointer stream (unified multi-touch pool IDs 2..5)
         if (trigger.touchPolicy == TouchPolicy.PASS_THROUGH) {
             val streamKey = "fwd_${trigId}_$pointerId"
-            enqueue(
-                trigId,
-                QueuedTask.ForwardDown(
-                    streamKey = streamKey,
-                    x = rawX,
-                    y = rawY,
-                    dispatchMode = trigger.dispatchMode,
-                    label = trigger.label
-                )
-            )
+            val canUseShizuku = trigger.dispatchMode != DispatchEnginePreference.ACCESSIBILITY_ONLY && shizukuDispatcher.isReady()
+            if (canUseShizuku) {
+                val pid = acquireForwardPointerId(streamKey)
+                syncPointerSnapshots()
+                shizukuDispatcher.forwardPointerDownAsync(pid, rawX, rawY) { ok, latMs ->
+                    val backend = if (ok) DispatchBackendTag.SHZ else DispatchBackendTag.ERR
+                    updateBadge(trigId) {
+                        it.copy(
+                            backend = backend,
+                            lastLatencyMs = latMs,
+                            lastEventSummary = if (ok) "FWD DOWN p#$pid" else "FWD ERR p#$pid"
+                        )
+                    }
+                    if (!ok) {
+                        releaseForwardPointerId(streamKey)
+                        syncPointerSnapshots()
+                    }
+                }
+            } else {
+                // Accessibility-only mode: remember down timestamp/pos via badge; tap-through fires on UP
+                // so the game button beneath this trigger still gets pressed instead of being swallowed.
+                updateBadge(trigId) {
+                    it.copy(
+                        backend = if (accessibilityDispatcher.isReady()) DispatchBackendTag.A11Y else DispatchBackendTag.ERR,
+                        lastEventSummary = if (accessibilityDispatcher.isReady()) "A11Y PASS armed" else "NO SHZ/A11Y"
+                    )
+                }
+            }
         }
 
         // 2. Independent per-trigger press action (if configured)
@@ -408,23 +432,11 @@ class InputDispatchRouter(
         rawY: Float
     ) {
         if (trigger.touchPolicy != TouchPolicy.PASS_THROUGH) return
+        if (trigger.dispatchMode == DispatchEnginePreference.ACCESSIBILITY_ONLY || !shizukuDispatcher.isReady()) return
         val trigId = trigger.stableTriggerId
-        val worker = triggerWorkers[trigId]
-        // Drop redundant move frames if worker queue already has 4+ items to eliminate lag
-        if (worker != null && worker.depth.get() >= 4) {
-            return
-        }
         val streamKey = "fwd_${trigId}_$pointerId"
-        enqueue(
-            trigId,
-            QueuedTask.ForwardMove(
-                streamKey = streamKey,
-                x = rawX,
-                y = rawY,
-                dispatchMode = trigger.dispatchMode,
-                label = trigger.label
-            )
-        )
+        val pid = forwardPointerPool.peek(streamKey)?.let { FORWARD_POINTER_BASE + it } ?: return
+        shizukuDispatcher.forwardPointerMoveAsync(pid, rawX, rawY)
     }
 
     fun onTriggerPointerUp(
@@ -437,16 +449,28 @@ class InputDispatchRouter(
         val trigId = trigger.stableTriggerId
         if (trigger.touchPolicy == TouchPolicy.PASS_THROUGH) {
             val streamKey = "fwd_${trigId}_$pointerId"
-            enqueue(
-                trigId,
-                QueuedTask.ForwardUp(
-                    streamKey = streamKey,
-                    x = rawX,
-                    y = rawY,
-                    dispatchMode = trigger.dispatchMode,
-                    label = trigger.label
+            val shizukuPid = releaseForwardPointerId(streamKey)
+            if (shizukuPid != null) {
+                shizukuDispatcher.forwardPointerUpAsync(shizukuPid, rawX, rawY)
+                syncPointerSnapshots()
+            } else if (accessibilityDispatcher.isReady() && trigger.dispatchMode != DispatchEnginePreference.SHIZUKU_ONLY) {
+                // Accessibility-only pass-through fallback: tap exact raw screen coordinates so underlying game receives it
+                enqueue(
+                    trigId,
+                    QueuedTask.Gesture(
+                        action = GestureAction(
+                            type = GestureActionType.TAP,
+                            x = rawX,
+                            y = rawY,
+                            durationMs = 28L
+                        ),
+                        dispatchMode = DispatchEnginePreference.ACCESSIBILITY_ONLY,
+                        linkedSim = null,
+                        reason = "PASS_TAP",
+                        label = trigger.label
+                    )
                 )
-            )
+            }
         }
 
         val (decision, token) = pointerCoordinator.onPointerUp(trigId, pointerId)
@@ -515,16 +539,10 @@ class InputDispatchRouter(
         val trigId = trigger.stableTriggerId
         if (trigger.touchPolicy == TouchPolicy.PASS_THROUGH) {
             val streamKey = "fwd_${trigId}_$pointerId"
-            enqueue(
-                trigId,
-                QueuedTask.ForwardUp(
-                    streamKey = streamKey,
-                    x = rawX,
-                    y = rawY,
-                    dispatchMode = trigger.dispatchMode,
-                    label = trigger.label
-                )
-            )
+            val shizukuPid = releaseForwardPointerId(streamKey)
+            if (shizukuPid != null) {
+                shizukuDispatcher.forwardPointerUpAsync(shizukuPid, rawX, rawY)
+            }
         }
         pointerCoordinator.onPointerCancel(pointerId)
         pendingReleaseJobs.remove(trigId)?.cancel()

@@ -44,9 +44,19 @@ class GameAssistApp : Application() {
     private val _overlayRunning = MutableStateFlow(false)
     val overlayRunning: StateFlow<Boolean> = _overlayRunning.asStateFlow()
 
+    private fun autoConfigureShizukuUntrustedTouchesIfReady() {
+        appScope.launch {
+            val status = permissionManager.refresh()
+            if (status.shizukuAuthorized && !status.untrustedTouchesAllowed) {
+                permissionManager.allowUntrustedTouchesViaShizuku()
+            }
+        }
+    }
+
     private val binderListener = Shizuku.OnBinderReceivedListener {
         permissionManager.refresh()
         dualTouchEngine.refreshAvailability()
+        autoConfigureShizukuUntrustedTouchesIfReady()
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
@@ -57,6 +67,7 @@ class GameAssistApp : Application() {
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
         permissionManager.refresh()
         dualTouchEngine.refreshAvailability()
+        autoConfigureShizukuUntrustedTouchesIfReady()
     }
 
     override fun onCreate() {
@@ -71,6 +82,7 @@ class GameAssistApp : Application() {
         }
         permissionManager.refresh()
         dualTouchEngine.refreshAvailability()
+        autoConfigureShizukuUntrustedTouchesIfReady()
     }
 
     fun setOverlayRunning(running: Boolean) {
